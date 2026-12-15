@@ -1,0 +1,482 @@
+name: 1 Build PattN (byClaude) from source
+
+# Builds the newest official PattN release for Windows x64 only and publishes it as a release of this
+# repository (same tag and version as upstream's newest release, prereleases included).
+#
+#  * PattN (the WPF app, AmazTool and its submodules) is fetched from patterniha/PattN on every run.
+#  * The libraries/cores PattN bundles are cloned from their own repositories and compiled here:
+#      - patterniha/Xray-core        -> xray.exe            (Go, windows/amd64)
+#      - patterniha/Aether           -> aether.exe          (Rust, x86_64-pc-windows-msvc, feature "tor")
+#                                    -> psiphon-tunnel-core.exe and lyrebird.exe (Go, built by Aether's own scripts)
+#    Upstream takes all of these from their latest releases; here they are built from the source of that release.
+#  * Base tools (the .NET SDK, Go, Rust, CMake, NASM) come ready-made. NuGet packages are restored as usual.
+#  * Still downloaded, like upstream does: 2dust's core bundle (sing-box, mihomo, ...), the geo data files and
+#    Iran rule-sets, and Psiphon's signed server list (checked against Psiphon's key).
+#
+# Nothing is published as a workflow artifact for download: the jobs hand files to each other through artifacts
+# that are deleted after one day. The only deliverable is the release.
+#
+# Secrets, all optional:
+#   GPG_PRIVATE_KEY  adds a detached .sig for the zip and the public key to the release, like upstream. The key
+#                    must have no passphrase.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'PattN tag to build (empty = newest upstream release, prereleases included)'
+        required: false
+        type: string
+      xray_ref:
+        description: 'patterniha/Xray-core tag or branch to build (empty = its latest release)'
+        required: false
+        type: string
+      aether_ref:
+        description: 'patterniha/Aether tag or branch to build (empty = its latest release)'
+        required: false
+        type: string
+      force_prerelease:
+        description: 'Publish as prerelease even if upstream marks the release as stable'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-pattn
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: patterniha/PattN
+  XRAY_REPO: patterniha/Xray-core
+  AETHER_REPO: patterniha/Aether
+
+jobs:
+  resolve:
+    name: Find the versions to build
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.r.outputs.tag }}
+      version: ${{ steps.r.outputs.version }}
+      prerelease: ${{ steps.r.outputs.prerelease }}
+      xray_ref: ${{ steps.r.outputs.xray_ref }}
+      aether_ref: ${{ steps.r.outputs.aether_ref }}
+    steps:
+      - name: Resolve the upstream release and the dependency refs
+        id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_XRAY: ${{ inputs.xray_ref }}
+          INPUT_AETHER: ${{ inputs.aether_ref }}
+          FORCE_PRE: ${{ inputs.force_prerelease }}
+        run: |
+          set -euo pipefail
+
+          # PattN itself: newest release by date, prereleases included (all of PattN's releases are prereleases)
+          TAG="$INPUT_TAG"
+          if [ -n "$TAG" ]; then
+            PRE="$(gh release view "$TAG" -R "$UPSTREAM" --json isPrerelease -q .isPrerelease 2>/dev/null || echo false)"
+          else
+            LINE="$(gh release list -R "$UPSTREAM" --exclude-drafts --limit 1 \
+              --json tagName,isPrerelease -q '.[] | "\(.tagName) \(.isPrerelease)"')"
+            TAG="${LINE% *}"
+            PRE="${LINE##* }"
+          fi
+          if [ "$FORCE_PRE" = "true" ]; then PRE=true; fi
+
+          # a dependency: its latest (non-prerelease) release, which is what PattN's packaging downloads;
+          # the newest release of any kind when it has no stable one
+          latest() {
+            gh release view -R "$1" --json tagName -q .tagName 2>/dev/null \
+              || gh release list -R "$1" --exclude-drafts --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null \
+              || true
+          }
+          XRAY_REF="${INPUT_XRAY:-$(latest "$XRAY_REPO")}"
+          AETHER_REF="${INPUT_AETHER:-$(latest "$AETHER_REPO")}"
+
+          for pair in "PattN tag:$TAG" "Xray-core ref:$XRAY_REF" "Aether ref:$AETHER_REF"; do
+            if ! [[ "${pair#*:}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::could not determine the ${pair%%:*} (got '${pair#*:}')"
+              exit 1
+            fi
+          done
+
+          {
+            echo "tag=$TAG"
+            echo "version=${TAG#v}"
+            echo "prerelease=$PRE"
+            echo "xray_ref=$XRAY_REF"
+            echo "aether_ref=$AETHER_REF"
+          } >> "$GITHUB_OUTPUT"
+          echo "PattN $TAG (prerelease=$PRE) | Xray-core $XRAY_REF | Aether $AETHER_REF"
+
+  # ------------------------------------------------------------------ Xray-core (Go)
+  xray:
+    name: Build xray.exe
+    needs: resolve
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.build.outputs.sha }}
+    steps:
+      - name: Checkout patterniha/Xray-core
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.XRAY_REPO }}
+          ref: ${{ needs.resolve.outputs.xray_ref }}
+          fetch-depth: '0'
+          persist-credentials: false
+
+      - name: Set up Go (the version go.mod asks for)
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Get project dependencies
+        run: go mod download
+
+      - name: Build xray.exe
+        id: build
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          mkdir -p build_assets
+          COMMID="$(git describe --always --dirty)"
+          # the command of the project's own release workflow for Windows
+          go build -o build_assets/xray.exe -trimpath -buildvcs=false -gcflags="all=-l=4" \
+            -ldflags="-X github.com/xtls/xray-core/core.build=${COMMID} -s -w -buildid=" -v ./main
+          ls -la build_assets
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Hand over xray.exe
+        uses: actions/upload-artifact@v7
+        with:
+          name: xray-windows
+          path: build_assets/xray.exe
+          retention-days: 1
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ Aether + Psiphon + lyrebird
+  aether:
+    name: Build aether.exe, psiphon-tunnel-core.exe, lyrebird.exe
+    needs: resolve
+    runs-on: windows-latest
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: aether
+    steps:
+      - name: Checkout patterniha/Aether
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.AETHER_REPO }}
+          ref: ${{ needs.resolve.outputs.aether_ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Read the Go version from Aether's own release workflow
+        run: |
+          set -euo pipefail
+          GO_VER="$(grep -m1 -oE 'go-version: *"?[0-9][0-9.]*' ../.github/workflows/release.yml | grep -oE '[0-9][0-9.]*$' || true)"
+          : "${GO_VER:=1.26}"
+          echo "AETHER_GO=$GO_VER" >> "$GITHUB_ENV"
+          echo "Go $GO_VER"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.AETHER_GO }}
+
+      - name: Install CMake and Ninja
+        uses: lukka/get-cmake@latest
+
+      - name: Install NASM
+        uses: ilammy/setup-nasm@v1
+
+      - name: Build pluggable transports (lyrebird)
+        run: bash ../pt-build.sh windows amd64 "$PWD/pt" "" "$PWD/LICENSES"
+
+      - name: Build Psiphon's console client
+        run: bash ../psiphon-build.sh windows amd64 "$PWD/pt" "" "$PWD/LICENSES"
+
+      - name: Build aether.exe
+        run: cargo build --release --features tor --target x86_64-pc-windows-msvc
+
+      - name: Collect licenses
+        run: |
+          set -euo pipefail
+          cp ../LICENSE LICENSES/aether-LICENSE.txt
+          python ../third-party-notices.py --target x86_64-pc-windows-msvc --features tor --output LICENSES/THIRD-PARTY-NOTICES.txt
+
+      - name: Stage the programs
+        id: sha
+        run: |
+          set -euo pipefail
+          mkdir -p ../stage/pt
+          for f in "target/x86_64-pc-windows-msvc/release/aether.exe" "pt/lyrebird.exe" "pt/psiphon-tunnel-core.exe"; do
+            [ -f "$f" ] || { echo "::error::$f was not built"; exit 1; }
+          done
+          cp target/x86_64-pc-windows-msvc/release/aether.exe ../stage/
+          cp pt/lyrebird.exe pt/psiphon-tunnel-core.exe ../stage/pt/
+          cp -R LICENSES ../stage/LICENSES
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          find ../stage -type f | sort
+
+      - name: Hand over the programs
+        uses: actions/upload-artifact@v7
+        with:
+          name: aether-windows
+          path: stage
+          retention-days: 1
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ the WPF app
+  app:
+    name: Build the PattN app (win-x64)
+    needs: resolve
+    runs-on: windows-latest
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      RID: win-x64
+      ExtOpt: '-p:EnableWindowsTargeting=true'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout PattN at the release tag
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ env.TAG }}
+          submodules: recursive
+          fetch-depth: '0'
+          persist-credentials: false
+
+      - name: Purge preinstalled SDKs
+        shell: pwsh
+        run: |
+          dotnet --list-sdks | % {
+            $_ -match '^\S+\s+\[(.+)\]$' > $null
+            $d = Join-Path $Matches[1] $_.Split()[0]
+            Write-Host "Removing $d"
+            rm $d -r -fo
+          }
+          dotnet --list-sdks 2>$null; $LASTEXITCODE=0
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Decide the app version
+        run: |
+          # upstream passes the release tag as the app version (x.y.z-P<n>); anything else keeps Directory.Build.props
+          if [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-P[0-9]+)?$ ]]; then
+            echo "Version=$TAG" >> "$GITHUB_ENV"
+          else
+            echo "::warning::tag '$TAG' is not x.y.z-P<n>; the version from Directory.Build.props is kept"
+          fi
+          RAW="$GITHUB_WORKSPACE/x64"
+          echo "OUTPUT=${RAW//\\//}" >> "$GITHUB_ENV"
+
+      - name: Build AmazTool
+        working-directory: ./v2rayN
+        run: dotnet publish ./AmazTool/AmazTool.csproj -c Release -r $RID -p:SelfContained=true -p:PublishTrimmed=true $ExtOpt -p:IsAot=false ${Version:+-p:Version=$Version} -o "$OUTPUT"
+
+      - name: Build PattN (WPF)
+        working-directory: ./v2rayN
+        run: dotnet publish ./v2rayN.Windows/v2rayN.Windows.csproj -c Release -r $RID -p:SelfContained=true $ExtOpt ${Version:+-p:Version=$Version} -o "$OUTPUT"
+
+      - name: Remove debug symbols
+        run: |
+          find "$OUTPUT" -type f \( -name '*.pdb' -o -name '*.debug' -o -name '*.dbg' -o -name '*.sym' \) -delete
+          find "$OUTPUT" -name '*.dSYM' -exec rm -rf {} + || true
+
+      - name: Hand over the app
+        uses: actions/upload-artifact@v7
+        with:
+          name: pattn-app
+          path: ${{ env.OUTPUT }}
+          retention-days: 1
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ package and publish
+  release:
+    name: Package and publish the release
+    needs: [resolve, xray, aether, app]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+      XRAY_REF: ${{ needs.resolve.outputs.xray_ref }}
+      AETHER_REF: ${{ needs.resolve.outputs.aether_ref }}
+      GH_TOKEN: ${{ github.token }}
+      PKG: PattN-windows-64
+    steps:
+      - name: Checkout PattN (packaging scripts and licenses)
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Download the app
+        uses: actions/download-artifact@v8
+        with:
+          name: pattn-app
+          path: ${{ env.PKG }}
+
+      - name: Download xray.exe
+        uses: actions/download-artifact@v8
+        with:
+          name: xray-windows
+          path: xray-out
+
+      - name: Download the Aether programs
+        uses: actions/download-artifact@v8
+        with:
+          name: aether-windows
+          path: aether-out
+
+      - name: Add 2dust's core bundle (sing-box, mihomo, ...)
+        run: |
+          set -euo pipefail
+          wget -nv -O core-bin.zip "https://github.com/2dust/v2rayN-core-bin/raw/refs/heads/master/v2rayN-windows-64.zip"
+          7z x -y core-bin.zip > /dev/null
+          [ -d v2rayN-windows-64 ] || { echo "::error::core-bin.zip has no v2rayN-windows-64 folder"; exit 1; }
+          # no overwriting: whatever the build produced wins
+          cp -an v2rayN-windows-64/. "$PKG"/
+
+      - name: Bundle the Xray core built from patterniha/Xray-core
+        run: |
+          set -euo pipefail
+          mkdir -p "$PKG/bin/xray"
+          cp -f xray-out/xray.exe "$PKG/bin/xray/xray.exe"
+
+      - name: Bundle Aether, Psiphon and lyrebird, with their licenses and Psiphon's server list
+        run: |
+          set -euo pipefail
+          BIN="$PKG/bin"
+          A="$BIN/aether"
+          mkdir -p "$A"
+
+          # the three programs side by side, where the app looks for them (bin/aether)
+          cp aether-out/aether.exe "$A/"
+          cp aether-out/pt/lyrebird.exe aether-out/pt/psiphon-tunnel-core.exe "$A/"
+          for f in aether.exe lyrebird.exe psiphon-tunnel-core.exe; do [ -f "$A/$f" ] || { echo "::error::$f missing"; exit 1; }; done
+
+          # licenses: the ones the build wrote, the two texts PattN carries, and lyrebird's own
+          cp -R aether-out/LICENSES "$A/LICENSES"
+          cp licenses/aether/AGPL-3.0.txt licenses/aether/GPL-3.0.txt "$A/"
+          LY="$(ls aether-out/LICENSES/lyrebird-LICENSE* 2>/dev/null | head -n 1 || true)"
+          if [ -n "$LY" ]; then cp "$LY" "$A/lyrebird-LICENSE.txt"; else echo "::warning::no lyrebird license file in the build output"; fi
+
+          cat > "$A/NOTICE.txt" <<NOTICE
+          Programs in this folder
+          =======================
+
+          This build of PattN contains these three programs, compiled from source by this repository's workflow,
+          and runs them as programs of their own. Each is under its own license; the texts are in this folder and
+          in the LICENSES folder.
+
+          aether.exe
+            The Aether WARP client by CluvexStudio, as forked by patterniha.
+            License: GNU Affero General Public License, version 3 only (AGPL-3.0.txt).
+            Source code: https://github.com/${AETHER_REPO} (${AETHER_REF}, commit ${{ needs.aether.outputs.sha }})
+
+          psiphon-tunnel-core.exe
+            Psiphon's console client, which aether runs for profiles that use Psiphon.
+            License: GNU General Public License, version 3 (GPL-3.0.txt).
+            Source code: https://github.com/Psiphon-Labs/psiphon-tunnel-core ; the repository and commit this build
+            comes from are named in psiphon-build.sh of the Aether source above.
+
+          lyrebird.exe
+            The Tor Project's pluggable transport, which aether runs for Tor bridges.
+            License: a BSD license (lyrebird-LICENSE.txt).
+            Source code: https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird ; the commit
+            this build comes from is named in pt-build.sh of the Aether source above.
+          NOTICE
+          sed -i 's/^          //' "$A/NOTICE.txt"
+
+          # Psiphon's signed server list (checked against Psiphon's key, at least 50 entries): PattN's own function.
+          # The script only defines functions when sourced.
+          source scripts/package-aether.sh
+          WORK="$(mktemp -d)"
+          psiphon_bundle "$BIN" "$WORK"
+
+      - name: Bundle the geo data files and Iran rule-sets
+        run: |
+          set -euo pipefail
+          wget -nv -O "$PKG/bin/geosite.dat" "https://github.com/FDeghy/Iran-v2ray-rules/releases/latest/download/geosite.dat"
+          wget -nv -O "$PKG/bin/geoip.dat"   "https://github.com/FDeghy/Iran-v2ray-rules/releases/latest/download/geoip.dat"
+          mkdir -p "$PKG/bin/srss"
+          wget -nv -O "$PKG/bin/srss/geosite-category-ir.srs" "https://raw.githubusercontent.com/chocolate4u/Iran-sing-box-rules/rule-set/geosite-category-ir.srs"
+          wget -nv -O "$PKG/bin/srss/geoip-ir.srs"            "https://raw.githubusercontent.com/chocolate4u/Iran-sing-box-rules/rule-set/geoip-ir.srs"
+
+      - name: Package the zip
+        run: |
+          set -euo pipefail
+          7z a -tZip "$PKG.zip" "$PKG" -mx1 > /dev/null
+          mkdir -p release-files
+          mv "$PKG.zip" release-files/
+          ls -la release-files
+
+      - name: Sign with GPG (only when GPG_PRIVATE_KEY is set)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "GPG_PRIVATE_KEY is not set, skipping the detached signature."
+            exit 0
+          fi
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          KEY="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          cd release-files
+          gpg --batch --yes --armor --detach-sign --output "$PKG.zip.sig" "$PKG.zip"
+          gpg --armor --export "$KEY" > PattN-public-key.asc
+
+      - name: Write the release notes
+        run: |
+          {
+            echo "Unofficial Windows x64 build of [PattN $TAG](https://github.com/$UPSTREAM/releases/tag/$TAG), compiled from source by this repository's workflow."
+            echo
+            echo "- PattN: \`$(git rev-parse HEAD)\`"
+            echo "- Xray-core ([$XRAY_REPO](https://github.com/$XRAY_REPO), $XRAY_REF): \`${{ needs.xray.outputs.sha }}\`"
+            echo "- Aether, Psiphon, lyrebird ([$AETHER_REPO](https://github.com/$AETHER_REPO), $AETHER_REF): \`${{ needs.aether.outputs.sha }}\`"
+            echo "- sing-box, mihomo and the other cores in the bundle come from [2dust/v2rayN-core-bin](https://github.com/2dust/v2rayN-core-bin) as upstream does, the geo files from FDeghy/Iran-v2ray-rules."
+          } > notes.md
+          cat notes.md
+
+      - name: Create or update the release
+        run: |
+          set -euo pipefail
+          TITLE="PattN v$VERSION"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Updating the existing release $TAG"
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --title "$TITLE" \
+              --notes-file notes.md --prerelease="$PRERELEASE"
+            gh release upload "$TAG" release-files/* -R "$GITHUB_REPOSITORY" --clobber
+          else
+            echo "Creating the release $TAG (prerelease=$PRERELEASE)"
+            gh release create "$TAG" release-files/* -R "$GITHUB_REPOSITORY" \
+              --title "$TITLE" --notes-file notes.md \
+              --target "$GITHUB_SHA" --prerelease="$PRERELEASE"
+          fi
+          echo "Published: $TAG"
